@@ -7,6 +7,10 @@ on:
       - writer
   workflow_dispatch:
 
+concurrency:
+  group: sync-gh-page
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
@@ -29,7 +33,18 @@ jobs:
       - name: Replace .md with .html in references
         working-directory: source
         run: |
-          find . -name "*.md" -not -path "./.git/*" -exec sed -i -E 's/^(\[[^]]+\]:.*)\.md$/\1.html/g' {} +
+          find . -path ./.git -prune -o -name "*.md" -print0 \
+            | xargs -0 -r sed -i -E 's/^(\[[^]]+\]:.*)\.md$/\1.html/g'
+
+      - name: Determine target directory
+        run: |
+          if [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            echo "TARGET=release" >> "$GITHUB_ENV"
+          elif [ "${{ github.ref }}" = "refs/heads/writer" ]; then
+            echo "TARGET=writing" >> "$GITHUB_ENV"
+          else
+            echo "TARGET=" >> "$GITHUB_ENV"
+          fi
 
       - name: Configure git
         working-directory: gh-page
@@ -37,21 +52,13 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-      - name: Sync release (from main)
-        if: github.ref == 'refs/heads/main'
+      - name: Sync source to ${{ env.TARGET }}
+        if: env.TARGET != ''
         working-directory: gh-page
         run: |
-          rm -rf release
-          mkdir release
-          rsync -a --exclude='.git' --exclude='.github' ../source/ release/
-
-      - name: Sync writing (from writer)
-        if: github.ref == 'refs/heads/writer'
-        working-directory: gh-page
-        run: |
-          rm -rf writing
-          mkdir writing
-          rsync -a --exclude='.git' --exclude='.github' ../source/ writing/
+          rm -rf "$TARGET"
+          mkdir "$TARGET"
+          rsync -a --exclude='.git' --exclude='.github' ../source/ "$TARGET"/
 
       - name: Commit and push
         working-directory: gh-page
@@ -59,11 +66,10 @@ jobs:
           git add -A
           if git diff --staged --quiet; then
             echo "No changes to sync"
-          else
-            if [ "${{ github.ref }}" = "refs/heads/main" ]; then
-              git commit -m "Auto sync main -> release"
-            else
-              git commit -m "Auto sync writer -> writing"
-            fi
-            git push
+            exit 0
           fi
+          git commit -m "Auto sync ${TARGET}"
+          git push || {
+            git pull --rebase origin gh-page
+            git push
+          }
